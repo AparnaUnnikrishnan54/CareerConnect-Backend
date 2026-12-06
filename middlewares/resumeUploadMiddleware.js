@@ -1,0 +1,30 @@
+const multer=require('multer')
+const crypto=require('crypto')
+const path=require('path')
+
+const storage=multer.diskStorage({
+    destination:(req,file,callback)=>{
+        callback(null,'uploads/resumes')
+    },
+    filename:(req,file,callback)=>{
+        const uniqueName=`${crypto.randomUUID()}${path.extname(file.originalname)}`
+        callback(null,uniqueName)
+    }
+})
+
+const fileFilter=(req,file,callback)=>{
+    if(file.mimetype==='application/pdf'){
+        callback(null,true)
+    }
+    else{
+        callback(new Error('Only PDF resumes are allowed'))
+    }
+}
+
+const resumeUpload=multer({
+    storage,
+    fileFilter,
+    limits:{fileSize:5*1024*1024}
+})
+
+module.exports=resumeUpload
