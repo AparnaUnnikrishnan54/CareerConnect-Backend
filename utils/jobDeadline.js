@@ -4,7 +4,7 @@ const parseApplicationDeadline=(value)=>{
     if(typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)){
         
         //convert the date-only string into the end of the day
-        const deadline=new Date(`${value}T23:59:59.999Z`)
+        const deadline = new Date(`${value}T18:29:59.999Z`)
 
         //validate the converted Date object
         if(!Number.isNaN(deadline.getTime())&&deadline.toISOString().startsWith(value)){

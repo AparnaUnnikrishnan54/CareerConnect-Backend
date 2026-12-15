@@ -14,7 +14,7 @@ exports.saveJobController=async(req,res) =>{
         //find job
         const job=await jobModel.findOne({
             _id:jobId,
-            moderationStatus:'approved',
+            moderationStatus:'published',
             isActive:true,
             applicationDeadline:{$gte:new Date()}
         })

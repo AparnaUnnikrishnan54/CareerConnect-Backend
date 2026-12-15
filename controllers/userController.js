@@ -165,6 +165,16 @@ exports.updateMyProfileController = async (req, res) => {
     try {
         const allowedFields = ['username', 'phone', 'bio']
 
+        if (req.user.role === 'jobSeeker') {
+            allowedFields.push(
+                'location',
+                'skills',
+                'experienceLevel',
+                'preferredJobRole',
+                'education'
+            )
+        }
+
         if (req.user.role === 'recruiter') {
             allowedFields.push(
                 'companyName',
@@ -191,23 +201,114 @@ exports.updateMyProfileController = async (req, res) => {
                 message: 'No valid fields provided for update'
             })
         }
-
-        // Validate fields
-        for (const field in updates) {
-
-            // Allow null specifically for companyLogo
-            if (field === 'companyLogo' && updates[field] === null) {
-                continue
+        // Validate string fields
+const stringFields = [
+            'username',
+            'phone',
+            'bio',
+            'location',
+            'experienceLevel',
+            'preferredJobRole',
+            'companyName',
+            'officialEmail',
+            'website',
+            'companyLocation',
+            'industry',
+            'companySize',
+            'companyDescription'
+        ]
+      
+        for (const field of stringFields) {
+            if(updates[field]!==undefined){
+                if(typeof updates[field]!=='string'){
+                    return res.status(400).json({message:`${field} must be a string`})
+                }
+                updates[field]=updates[field].trim()
             }
+        }
 
-            if (typeof updates[field] !== 'string') {
+        // Validate skills
+        if (updates.skills !== undefined) {
+            if (
+                !Array.isArray(updates.skills) ||
+                !updates.skills.every(skill => typeof skill === 'string')
+            ) {
                 return res.status(400).json({
-                    message: `${field} must be a string`
+                    message: 'Skills must be an array of strings'
                 })
             }
 
-            updates[field] = updates[field].trim()
+            updates.skills = updates.skills
+                .map(skill => skill.trim())
+                .filter(Boolean)
         }
+
+        // Validate education
+if (updates.education !== undefined) {
+    const education = updates.education
+
+    // Check whether education is an object
+    if (
+        typeof education !== 'object' ||
+        education === null ||
+        Array.isArray(education)
+    ) {
+        return res.status(400).json({
+            message: 'Invalid education details'
+        })
+    }
+
+    const { degree, institution, graduationYear } = education
+
+    // Validate field types
+    if (
+        (degree !== undefined && typeof degree !== 'string') ||
+        (institution !== undefined && typeof institution !== 'string')
+    ) {
+        return res.status(400).json({
+            message: 'Invalid education details'
+        })
+    }
+
+    const cleanDegree = (degree || '').trim()
+    const cleanInstitution = (institution || '').trim()
+
+    // Treat an empty graduation year as not provided
+    const hasYear =
+        graduationYear !== undefined &&
+        graduationYear !== null &&
+        String(graduationYear).trim() !== ''
+
+    const hasEducationDetails =
+        cleanDegree || cleanInstitution || hasYear
+
+    // If any education detail is entered, require all three
+    if (hasEducationDetails) {
+        if (!cleanDegree || !cleanInstitution || !hasYear) {
+            return res.status(400).json({
+                message: 'Please provide all education details'
+            })
+        }
+
+        const year = Number(graduationYear)
+
+        if (
+            !Number.isInteger(year) ||
+            year < 1950 ||
+            year > new Date().getFullYear() + 10
+        ) {
+            return res.status(400).json({
+                message: 'Invalid graduation year'
+            })
+        }
+    }
+
+    updates.education = {
+        degree: cleanDegree,
+        institution: cleanInstitution,
+        graduationYear: hasYear ? Number(graduationYear) : undefined
+    }
+}
 
         if (updates.username !== undefined && !updates.username) {
             return res.status(400).json({
@@ -239,6 +340,7 @@ exports.updateMyProfileController = async (req, res) => {
         })
 
     } catch (error) {
+        console.error('Profile update error:', error)
         res.status(500).json({
             message: 'Server error',
             error: error.message

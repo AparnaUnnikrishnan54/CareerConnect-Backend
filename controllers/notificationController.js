@@ -37,7 +37,7 @@ exports.markNotificationAsReadController = async (req, res) => {
         const notification=await notificationModel.findOneAndUpdate(
             { _id:id, recipient:req.user.userId},
             {isRead:true},
-            {new:true }
+            { returnDocument: 'after' }
         )
         if (!notification) {
             return res.status(404).json({

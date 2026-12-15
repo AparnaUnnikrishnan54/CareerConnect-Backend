@@ -52,11 +52,10 @@ exports.verifyRecruiterController = async (req, res) =>{
 
         // Notify recruiter about successful verification
         await createNotification(
-            recruiter._id,
-            'Your recruiter account has been verified successfully.',
-            'recruiter',
-            recruiter._id
-        )
+    recruiter._id,
+    'Congratulations! 🎉 Your recruiter account has been successfully verified by the admin. You can now start posting jobs on CareerConnect.',
+    'recruiter'
+)
 
         res.status(200).json({
             message: 'Recruiter verified successfully',

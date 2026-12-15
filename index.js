@@ -1,12 +1,15 @@
+const dotenv=require('dotenv')
+dotenv.config()
+
+
 const express=require('express')
 const cors=require('cors')
-const dotenv=require('dotenv')
 const connectDB = require('./config/db')
 const userRoutes=require('./routes/userRoutes')
 const adminRoutes=require('./routes/adminRoutes')
 const jobRoutes=require('./routes/jobRoutes')
 const applicationRoutes=require('./routes/applicationRoutes')
-dotenv.config()
+
 const savedJobRoutes=require('./routes/savedJobRoutes')
 const interviewRoutes=require('./routes/interviewRoutes')
 const notificationRoutes=require('./routes/notificationRoutes')

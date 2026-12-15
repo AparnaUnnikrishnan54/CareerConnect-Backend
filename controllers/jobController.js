@@ -2,10 +2,16 @@ const mongoose = require('mongoose')
 const jobModel = require('../models/jobModel')
 const userModel = require('../models/userModel')
 const applicationModel = require('../models/applicationModel')
+const notificationModel = require('../models/notificationModel')
 const parseApplicationDeadline = require('../utils/jobDeadline')
 const escapeRegex = (text) => {
     return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
+
+const Groq = require('groq-sdk')
+const groq = new Groq({
+    apiKey: process.env.GROQ_API_KEY
+})
 
 //CREATE JOB (->recruiter)
 exports.createJobController = async (req, res) => {
@@ -81,8 +87,52 @@ exports.createJobController = async (req, res) => {
             postedBy: recruiter._id
         })
         await job.save()
+        // Send job alerts to matching active job seekers
+        try {
+            const jobSeekers = await userModel.find({ role: 'jobSeeker', accountStatus: 'active' }).select('_id skills prefferdJobRole')
+            //find existing alerts for this job to avoid duplicates
+            const existingNotifications = await notificationModel.find({ type: 'job', relatedId: job._id }).select('recipient')
+            const notifiedUsers = new Set(existingNotifications.map(notification => notification.recipient.toString()))
+            const matchingJobSeekers = jobSeekers.filter(user => {
+                // Match preferred job role (case-insensitive)
+                const preferredRole = user.preferredJobRole?.trim().toLowerCase() || ''
+                const jobTitle = job.title.trim().toLowerCase()
+
+                const roleMatch = preferredRole &&
+                    (jobTitle.includes(preferredRole) || preferredRole.includes(jobTitle))
+
+                // Match at least one skill (case-insensitive)
+                const userSkills = user.skills.map(skill => skill.trim().toLowerCase())
+                const jobSkills = job.skills.map(skill => skill.trim().toLowerCase())
+
+                const skillMatch = jobSkills.some(skill => userSkills.includes(skill))
+
+                //alert criteria: Either role OR skill should match
+                return (roleMatch || skillMatch) &&
+                    !notifiedUsers.has(user._id.toString())
+            })
+            // Create notifications for matching job seekers
+            if (matchingJobSeekers.length > 0) {
+                await notificationModel.insertMany(
+                    matchingJobSeekers.map(user => ({
+                        recipient: user._id,
+                        message: `A new job opportunity "${job.title}" has been posted by ${job.companyName}.`,
+                        type: 'job',
+                        relatedId: job._id,
+                        link: `/jobs/${job._id}`
+                    }))
+                )
+            }
+
+            console.log(`${matchingJobSeekers.length} job alerts created`)
+        } catch (notificationError) {
+            // Notification failure should not affect successful job posting
+            console.error('Job alert creation failed:', notificationError.message)
+        }
+
+
         res.status(201).json({
-            message: 'Job posted successfully. Awaiting Admin approval.',
+            message: 'Job posted successfully.',
             job
         })
     } catch (error) {
@@ -101,7 +151,7 @@ exports.getAllJobsController = async (req, res) => {
 
         //only approved,active and non-expired jobs
         const filter = {
-            moderationStatus: 'approved',
+            moderationStatus: 'published',
             isActive: true,
             applicationDeadline: { $gte: new Date() }
         }
@@ -156,18 +206,41 @@ exports.getAllJobsController = async (req, res) => {
                 filter.salaryMax = { $gte: min }
             }
         }
-        //pagination
+    // Get applied job IDs
+let appliedJobIds = []
+
+if (req.user && req.user.role === 'jobSeeker') {
+    const applications = await applicationModel.find({
+        applicant: req.user.userId
+    }).select('job')
+
+    appliedJobIds = applications.map(application => application.job)
+}
+
+// Exclude already-applied jobs
+const finalFilter = {
+    ...filter,
+    ...(appliedJobIds.length > 0 && {
+        _id: { $nin: appliedJobIds }
+    })
+}
+
+        // Pagination
         const currentPage = Math.max(1, Number(page) || 1)
         const pageSize = Math.min(50, Math.max(1, Number(limit) || 10))
         const skip = (currentPage - 1) * pageSize
 
-        // Fetch jobs for the current page
-        const jobs = await jobModel.find(filter).populate('postedBy', 'companyLogo').sort({ createdAt: -1 }).skip(skip).limit(pageSize)
-        // Count all matching jobs
-        const totalJobs = await jobModel.countDocuments(filter)
-        // Calculate total pages
-        const totalPages = Math.ceil(totalJobs / pageSize)
+        // Fetch jobs after filtering applied jobs
+        const jobs = await jobModel.find(finalFilter)
+            .populate('postedBy', 'companyLogo')
+            .sort({ createdAt: -1 })
+            .skip(skip)
+            .limit(pageSize)
 
+        // Count remaining jobs
+        const totalJobs = await jobModel.countDocuments(finalFilter)
+
+        const totalPages = Math.ceil(totalJobs / pageSize)
         res.status(200).json({
             message: 'Jobs fetched successfully',
             jobs,
@@ -197,7 +270,7 @@ exports.getSingleJobController = async (req, res) => {
         //fetch only publicly available jobs
         const job = await jobModel.findOne({
             _id: id,
-            moderationStatus: 'approved',
+            moderationStatus: 'published',
             isActive: true,
             applicationDeadline: { $gte: new Date() }
         }).populate('postedBy', 'companyLogo')
@@ -308,8 +381,6 @@ exports.updateJobController = async (req, res) => {
 
         //apply the updates to the job
         Object.assign(job, updates)
-
-        job.moderationStatus = 'pending'
         await job.save()
         res.status(200).json({
             message: 'Job updated successfully. Awaiting Admin approval.',
@@ -445,6 +516,281 @@ exports.getMySingleJobController = async (req, res) => {
     } catch (error) {
         return res.status(500).json({
             message: 'Failed to fetch job',
+            error: error.message
+        })
+    }
+}
+
+
+// GET PERSONALIZED JOB MATCH FOR A SINGLE JOB (->jobSeeker)
+exports.getJobMatchController = async (req, res) => {
+    try {
+        const { id } = req.params
+
+        // 1. Validate job ID
+        if (!mongoose.isObjectIdOrHexString(id)) {
+            return res.status(400).json({
+                message: 'Invalid job ID'
+            })
+        }
+
+        // 2. Fetch the logged-in job seeker's profile
+        const user = await userModel.findById(req.user.userId)
+
+        if (!user || user.role !== 'jobSeeker') {
+            return res.status(404).json({
+                message: 'Job seeker profile not found'
+            })
+        }
+
+        // 3. Fetch only the requested publicly available job
+        const job = await jobModel.findOne({
+            _id: id,
+            moderationStatus: 'published',
+            isActive: true,
+            applicationDeadline: { $gte: new Date() }
+        }).populate('postedBy', 'companyLogo').lean()
+
+        if (!job) {
+            return res.status(404).json({
+                message: 'Job not found or no longer available'
+            })
+        }
+
+        // 4. Normalize candidate skills
+        const userSkills = (user.skills || []).map(skill =>
+            skill.trim().toLowerCase()
+        )
+
+        // 5. Normalize job skills
+        const jobSkills = (job.skills || []).map(skill =>
+            skill.trim().toLowerCase()
+        )
+
+        // 6. Find matching and missing skills
+        const matchingSkills = job.skills.filter(skill =>
+            userSkills.includes(skill.trim().toLowerCase())
+        )
+
+        const missingSkills = job.skills.filter(skill =>
+            !userSkills.includes(skill.trim().toLowerCase())
+        )
+
+        // 7. Calculate skill match percentage
+        const skillMatch = jobSkills.length > 0
+            ? (matchingSkills.length / jobSkills.length) * 100
+            : 0
+
+        // 8. Check preferred job role
+        const preferredRole = user.preferredJobRole?.trim().toLowerCase() || ''
+        const jobTitle = job.title.trim().toLowerCase()
+
+        const roleMatch = preferredRole &&
+            (jobTitle.includes(preferredRole) ||
+                preferredRole.includes(jobTitle))
+
+        // 9. Check experience compatibility
+        const experienceMap = {
+            'Fresher': 0,
+            'Less than 1 year': 0.5,
+            '1-3 years': 2,
+            '3-5 years': 4,
+            '5+ years': 5
+        }
+
+        const candidateExperience = experienceMap[user.experienceLevel]
+
+        const experienceRanges = {
+            'Fresher': [0, 0],
+            'Entry-level': [0, 1],
+            'Mid-level': [1, 5],
+            'Senior-level': [5, Infinity]
+        }
+
+        const requiredExperience = experienceRanges[job.experienceLevel]
+
+        const experienceMatch =
+            candidateExperience !== undefined &&
+            requiredExperience &&
+            candidateExperience >= requiredExperience[0] &&
+            candidateExperience <= requiredExperience[1]
+
+        // 10. Calculate overall match percentage
+        let totalWeight = 0
+        let obtainedScore = 0
+
+        // Skills: 70%
+        if (userSkills.length > 0) {
+            totalWeight += 70
+            obtainedScore += (skillMatch / 100) * 70
+        }
+
+        // Preferred job role: 20%
+        if (preferredRole) {
+            totalWeight += 20
+            if (roleMatch) obtainedScore += 20
+        }
+
+        // Experience level: 10%
+        if (candidateExperience !== undefined) {
+            totalWeight += 10
+            if (experienceMatch) obtainedScore += 10
+        }
+
+        const matchPercentage = totalWeight > 0
+            ? Math.round((obtainedScore / totalWeight) * 100)
+            : 0
+
+        // 11. Return the job and its match information
+        return res.status(200).json({
+            message: 'Job match calculated successfully',
+            match: {
+                job,
+                matchPercentage,
+                matchingSkills,
+                missingSkills
+            }
+        })
+
+    } catch (error) {
+        return res.status(500).json({
+            message: 'Failed to calculate job match',
+            error: error.message
+        })
+    }
+}
+
+// AI JOB DESCRIPTION GENERATOR (->recruiter)
+exports.generateJobDescriptionController = async (req, res) => {
+    try {
+        const {
+            title,
+            skills,
+            experienceLevel,
+            jobType,
+            workMode,
+            location
+        } = req.body
+
+        // Validate required inputs
+        if (!title || !skills || !experienceLevel) {
+            return res.status(400).json({
+                message: 'Job title, skills and experience level are required'
+            })
+        }
+
+        // Normalize skills into an array
+        const skillList = Array.isArray(skills)
+            ? skills.map(skill => String(skill).trim()).filter(Boolean)
+            : String(skills).split(',').map(skill => skill.trim()).filter(Boolean)
+
+        if (skillList.length === 0) {
+            return res.status(400).json({
+                message: 'Please provide at least one required skill'
+            })
+        }
+
+        if (skillList.length > 30) {
+            return res.status(400).json({
+                message: 'Please provide no more than 30 skills'
+            })
+        }
+
+        const prompt = `
+You are an expert recruitment assistant.
+
+Generate professional and realistic job posting content using the details below.
+
+Job Title: ${String(title).trim().slice(0, 100)}
+Required Skills: ${skillList.join(', ')}
+Experience Level: ${String(experienceLevel).trim()}
+Job Type: ${jobType || 'Not specified'}
+Work Mode: ${workMode || 'Not specified'}
+Location: ${location || 'Not specified'}
+
+Generate the following:
+
+1. description:
+A clear and professional job overview explaining the role and its purpose.
+Write approximately 100-150 words.
+
+2. responsibilities:
+Provide 5-7 specific day-to-day responsibilities as an array of strings.
+
+3. requirements:
+Provide 5-7 relevant qualifications and requirements as an array of strings.
+
+Important instructions:
+- Keep the content relevant to the given job title and skills.
+- Do not invent company details, salary information, or benefits.
+- Do not assume qualifications or experience that were not provided.
+- Use clear, professional and recruiter-friendly language.
+- Avoid repeating the same points.
+`
+
+        const response = await groq.chat.completions.create({
+            model: 'openai/gpt-oss-20b',
+            messages: [
+                {
+                    role: 'system',
+                    content: 'You are a professional job description generator. Generate accurate, relevant job posting content and follow the requested JSON structure.'
+                },
+                {
+                    role: 'user',
+                    content: prompt
+                }
+            ],
+            response_format: {
+                type: 'json_schema',
+                json_schema: {
+                    name: 'job_description',
+                    strict: true,
+                    schema: {
+                        type: 'object',
+                        properties: {
+                            description: {
+                                type: 'string'
+                            },
+                            responsibilities: {
+                                type: 'array',
+                                items: {
+                                    type: 'string'
+                                }
+                            },
+                            requirements: {
+                                type: 'array',
+                                items: {
+                                    type: 'string'
+                                }
+                            }
+                        },
+                        required: [
+                            'description',
+                            'responsibilities',
+                            'requirements'
+                        ],
+                        additionalProperties: false
+                    }
+                }
+            },
+            temperature: 0.5,
+            max_completion_tokens: 2048
+        })
+
+        const generatedContent = JSON.parse(
+            response.choices[0].message.content
+        )
+
+        return res.status(200).json({
+            message: 'Job description generated successfully',
+            generatedContent
+        })
+
+    } catch (error) {
+        console.error('AI Job Description Generation Error:', error.message)
+
+        return res.status(500).json({
+            message: 'Unable to generate job description. Please try again.',
             error: error.message
         })
     }
