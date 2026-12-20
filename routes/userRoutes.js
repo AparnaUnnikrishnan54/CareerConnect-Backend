@@ -11,6 +11,8 @@ const router=express.Router()
 
 router.post('/register',userController.registerController)
 router.post('/login',userController.loginController)
+router.post('/google-login',userController.googleLoginController)
+router.post('/google-register', userController.googleRegisterController)
 
 // Authentication test
 router.get('/test-auth', 

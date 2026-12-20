@@ -8,8 +8,21 @@ const userSchema = new mongoose.Schema({
         type: String, required: true, unique: true
     },
     password: {
-        type: String, required: true
-    },
+    type: String,
+    required: function () {
+        return this.authProvider === 'local'
+    }
+},
+authProvider: {
+    type: String,
+    enum: ['local', 'google'],
+    default: 'local'
+},
+googleId: {
+    type: String,
+    unique: true,
+    sparse: true
+},
     role: {
         type: String,
         required: true,
